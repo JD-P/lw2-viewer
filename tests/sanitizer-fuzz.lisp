@@ -240,7 +240,7 @@
        (test-link-policy)
        (test-image-proxy-policy)
        (test-encoding-construction)
-       (lw2.sites:with-site-context ((first lw2.sites:*sites*))
+       (lw2.sites:with-site-context ((first lw2.sites:*sites*) :request nil)
 	 (dolist (attack *attack-corpus*)
 	   (assert-reparse-safe (sanitize-directly attack))
 	   (assert-reparse-safe (lw2.clean-html:clean-html attack)))

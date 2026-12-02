@@ -330,7 +330,10 @@
 	    (:condition
 	     (error-to-html x))
 	    (:notification
-	     (format out-stream "<p>~A</p>" (cdr (assoc :message x))))
+	     ;; Notification messages are backend-provided plain text.  They do not
+	     ;; pass through clean-html, so encode them at this output boundary.
+	     (format out-stream "<p>~A</p>"
+		     (encode-entities (cdr (assoc :message x)))))
 	    (:message
 	     (format out-stream "<ul class=\"comment-thread\"><li class=\"comment-item depth-odd\">")
 	     (unwind-protect
@@ -705,8 +708,15 @@
                    (funcall pagination out-stream fn))
                  :title title :description description :social-description social-description :current-uri current-uri :content-class content-class :robots robots :extra-head extra-head))))
 
-(defun set-cookie (key value &key (max-age (- (expt 2 31) 1)) (path "/"))
-  (hunchentoot:set-cookie key :value value :path path :max-age max-age :secure (site-secure *current-site*)))
+(defun set-cookie (key value &key (max-age (- (expt 2 31) 1)) (path "/")
+				    (same-site "Lax") (http-only t))
+  (hunchentoot:set-cookie key
+			 :value value
+			 :path path
+			 :max-age max-age
+			 :same-site same-site
+			 :secure (site-secure *current-site*)
+			 :http-only http-only))
 
 (defun ensure-session-token ()
   (set-cookie "session-token"
@@ -722,7 +732,8 @@
 						  (funcall lw2.resources::*link-header* stream delimit)))))
 					 (when (> (length output) 0)
 					   output)))
-  (unless lw2.resources::*push-option* (set-cookie "push" "t" :max-age (* 4 60 60))))
+  (unless lw2.resources::*push-option*
+    (set-cookie "push" "t" :max-age (* 4 60 60) :http-only nil)))
 
 (defun user-pref (key)
   (or (cdr (assoc key *current-prefs*))
@@ -733,7 +744,8 @@
   (if value
       (setf *current-prefs* (remove-duplicates (acons key value *current-prefs*) :key #'car :from-end t))
       (setf *current-prefs* (remove key *current-prefs* :key #'car)))
-  (set-cookie "prefs" (quri:url-encode (json:encode-json-to-string *current-prefs*))))
+  (set-cookie "prefs" (quri:url-encode (json:encode-json-to-string *current-prefs*))
+	      :http-only nil))
 
 (defmacro emit-page ((out-stream &rest args &key (return-code 200) &allow-other-keys) &body body)
   (once-only (return-code)

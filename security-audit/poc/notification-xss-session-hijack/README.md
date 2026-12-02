@@ -1,8 +1,9 @@
 # GreaterWrong notification-XSS session-hijack proof
 
 This is a local-only demonstration of the account-impact chain described in
-[`../../REPORT.md`](../../REPORT.md), specifically GW-10. It is **not** a
-direct-message-title exploit: the injection point is a raw `tagRel`
+[`../../REPORT.md`](../../REPORT.md), specifically GW-10 in the audited
+vulnerable revision `a60d1e09ae6dad8993b8d694a44c7efc05508e98`. It is **not**
+a direct-message-title exploit: the injection point is a raw `tagRel`
 notification constructed from a public post title. Direct-message access is
 the demonstrated consequence of stealing the victim's bearer token.
 
@@ -17,9 +18,11 @@ backend notification, that:
 The mock supplies the database/GraphQL transport, but the script first verifies
 that its message construction still exactly matches the installed ForumMagnum
 template in `packages/lesswrong/lib/notificationDataHelpers.tsx`. It also
-checks that the audited GreaterWrong raw-message sink is still present. The
-victim then visits the real GreaterWrong inbox route, where that message is
-rendered without encoding.
+checks that the audited GreaterWrong raw-message sink is still present. On the
+vulnerable baseline, the victim then visits the real GreaterWrong inbox route,
+where that message is rendered without encoding. On the hardened
+`security-audit` branch, that source guard intentionally stops the PoC before
+the viewer is started.
 
 ## Safety properties
 
@@ -34,10 +37,12 @@ rendered without encoding.
 
 ## Run
 
-From the repository root:
+Run this only against a separate checkout or copy of the audited vulnerable
+revision. From the hardened repository root, for example:
 
 ```bash
-python3 security-audit/poc/notification-xss-session-hijack/run_demo.py
+GW_VIEWER_SOURCE=/path/to/lw2-viewer-a60d1e09 \
+  python3 security-audit/poc/notification-xss-session-hijack/run_demo.py
 ```
 
 The defaults expect the audit workspace layout used to produce the report:
@@ -46,7 +51,7 @@ with `GW_FORUM_SOURCE` and `GW_VIEWER_SETUP` when necessary. The viewer source
 defaults to the repository containing this script and can be overridden with
 `GW_VIEWER_SOURCE`.
 
-Expected final output includes:
+Against the vulnerable baseline, expected final output includes:
 
 ```text
 [PASS] injected JavaScript exfiltrated the local auth cookie

@@ -438,7 +438,10 @@ def main() -> None:
         raise RuntimeError("ForumMagnum notification template no longer matches this PoC")
     viewer_source = (VIEWER_SOURCE / "lw2.lisp").read_text(encoding="utf-8")
     if VIEWER_RAW_MESSAGE_SINK not in viewer_source:
-        raise RuntimeError("GreaterWrong raw notification sink no longer matches this PoC")
+        raise RuntimeError(
+            "GreaterWrong raw notification sink is absent (the selected source may be fixed); "
+            "this PoC only runs against the audited vulnerable baseline"
+        )
 
     state = DemoState()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 4321), make_handler(state))

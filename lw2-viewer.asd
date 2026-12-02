@@ -75,7 +75,9 @@
 (asdf:defsystem :lw2-viewer/tests
   :depends-on (:lw2-viewer)
   :components ((:module "tests"
-		:components ((:file "sanitizer-fuzz"))))
+		:components ((:file "sanitizer-fuzz")
+			     (:file "security-hardening"))))
   :perform (test-op (operation component)
 	     (declare (ignore operation component))
-	     (uiop:symbol-call :lw2.sanitizer-fuzz :run-sanitizer-fuzz-tests)))
+	     (uiop:symbol-call :lw2.sanitizer-fuzz :run-sanitizer-fuzz-tests)
+	     (uiop:symbol-call :lw2.security-hardening-tests :run-security-hardening-tests)))

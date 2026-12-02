@@ -20,13 +20,13 @@ No CVE identifiers have been assigned to the application findings below. GW-01 t
 | GW-01 | Critical | Dynamically confirmed | Response-disclosing SSRF through the image proxy |
 | GW-02 | High | Dynamically confirmed | Unauthenticated blind SSRF through push registration |
 | GW-03 | High | Dynamically confirmed at sanitizer boundary | Unsafe HTML cleaning permits stored XSS |
-| GW-10 | High | Dynamically confirmed across local ForumMagnum/viewer functions | Stored XSS through raw notification messages |
+| GW-10 | High | Fixed and regression-tested on this branch; baseline dynamically confirmed | Stored XSS through raw notification messages |
 | GW-11 | High | Dynamically confirmed; upstream write path code-confirmed | Reflected and stored XSS through the RSS toolbar title |
 | GW-12 | High | Renderer dynamically confirmed; upstream write path code-confirmed | Stored click-triggered XSS through `javascript:` link-post URLs |
 | GW-04 | High | Code-confirmed | Image proxy permits disk/thread/resource exhaustion |
 | GW-05 | Medium | Dynamically confirmed, conditional delivery | Cookie-tossing XSS through theme cookies |
 | GW-06 | Medium | Code-confirmed, OAuth configuration only | OAuth login CSRF due to missing state validation |
-| GW-07 | Medium | Dynamically confirmed | Authentication cookies lack `HttpOnly` and explicit `SameSite` |
+| GW-07 | Medium | Fixed and regression-tested on this branch; baseline dynamically confirmed | Authentication cookies lack `HttpOnly` and explicit `SameSite` |
 | GW-08 | Varies | Dependency scan | 29 known npm advisories in production dependencies |
 | GW-09 | Low/config-dependent | Code-confirmed | Proxy headers are trusted without a trusted-proxy boundary |
 
@@ -123,13 +123,22 @@ Recommended remediation:
 Severity: High; provisional CVSS 3.1: 8.7 (`AV:N/AC:L/PR:L/UI:R/S:C/C:H/I:H/A:N`)
 CWE: CWE-79 (Cross-Site Scripting)
 
+Remediation status: fixed on the `security-audit` branch. The fallback
+notification renderer now applies `encode-entities` at the HTML output
+boundary. `tests/security-hardening.lisp` verifies that an event-handler
+payload is emitted as text and does not create an image element when reparsed.
+
 This is a concrete ordinary-author delivery path that does not depend on bypassing ForumMagnum's HTML-body sanitizer. ForumMagnum permits members to choose arbitrary post-title text (`packages/lesswrong/lib/collections/posts/newSchema.ts:423-434`) and to apply unrestricted tags (`packages/lesswrong/lib/collections/tagRels/newSchema.ts:12-39`, `packages/lesswrong/lib/voting/tagRelVoteRules.tsx:103-120`). When a public post is newly tagged, ForumMagnum notifies subscribers (`packages/lesswrong/server/callbacks/tagCallbackFunctions.ts:176-199`). The legacy notification message is constructed by directly interpolating the tag name and post title:
 
 ```ts
 return `New post tagged '${tag?.name}: ${post?.title}'`;
 ```
 
-GreaterWrong resolves only `comment`, `post`, and `message` notification document types to structured objects (`lw2.lisp:1765-1790`). A `tagRel` notification remains the original notification record. `write-index-items-to-html` then emits its `message` with no entity encoding or HTML cleaning (`lw2.lisp:325-348`):
+In the audited baseline, GreaterWrong resolves only `comment`, `post`, and
+`message` notification document types to structured objects
+(`lw2.lisp:1765-1790`). A `tagRel` notification remains the original
+notification record. `write-index-items-to-html` then emits its `message` with
+no entity encoding or HTML cleaning (`lw2.lisp:325-348`):
 
 ```lisp
 (format out-stream "<p>~A</p>" (cdr (assoc :message x)))
@@ -279,7 +288,16 @@ Recommended remediation: generate a cryptographically random, single-use state v
 Severity: Medium as an exploit amplifier
 CWE: CWE-1004
 
-The shared wrapper at `lw2.lisp:708-709` passes only `value`, `path`, `max-age`, and conditional `Secure`. Hunchentoot 1.3.1 defaults both `http-only` and `same-site` to NIL. This wrapper sets `lw2-auth-token`, `session-token`, and status/preference cookies.
+Remediation status: fixed on the `security-audit` branch. The shared cookie
+wrapper now emits explicit `SameSite=Lax` for every server-set cookie and
+`HttpOnly` for `lw2-auth-token`, `lw2-status`, `session-token`, and
+`flood-auth`. Preference and push-option cookies remain JavaScript-readable.
+`tests/security-hardening.lisp` verifies the actual serialized cookie headers.
+
+In the audited baseline, the shared wrapper at `lw2.lisp:708-709` passes only
+`value`, `path`, `max-age`, and conditional `Secure`. Hunchentoot 1.3.1
+defaults both `http-only` and `same-site` to NIL. This wrapper sets
+`lw2-auth-token`, `session-token`, and status/preference cookies.
 
 Local `/login` response:
 
