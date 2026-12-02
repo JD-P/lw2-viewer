@@ -1382,6 +1382,19 @@
 
 (defparameter *edit-post-template* (compile-template* "edit-post.html"))
 
+(defun post-edit-authorized-p (post)
+  "Whether the current user is an author represented in the post payload.
+
+The viewer deliberately performs this check before requesting raw Markdown:
+rendered post HTML is public, but editor source can contain private draft or
+collaboration markup."
+  (let ((user-id (and (boundp '*current-userid*) *current-userid*)))
+    (and user-id
+	 (or (equal user-id (cdr (assoc :user-id post)))
+	     (find user-id (cdr (assoc :coauthors post))
+		   :test #'equal
+		   :key (lambda (coauthor) (cdr (assoc :--id coauthor))))))))
+
 (define-page view-edit-post "/edit-post" (title url section tags post-id link-post)
   (request-method
     (:get ()
@@ -1391,6 +1404,8 @@
             (section (or section (loop for (sym . sec) in '((:draft . "drafts") (:meta . "meta") (:frontpage-date . "frontpage"))
                                        if (cdr (assoc sym post-body)) return sec
                                        finally (return "all")))))
+       (when (and post-id (not (post-edit-authorized-p post-body)))
+	 (error 'lw2-not-allowed-error))
        (emit-page (out-stream :title (if post-id "Edit Post" "New Post") :content-class "edit-post-page")
                   (render-template* *edit-post-template* out-stream
                                     :csrf-token csrf-token

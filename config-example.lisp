@@ -28,7 +28,9 @@
 	    :algolia-search-uri "https://www.lesswrong.com/api/search"
             :cache-db-path "./cache/")) ; Location of the cache database. Be sure to include the trailing slash.
 
-; (You can add more than one define-site directive.)
+; (You can add more than one define-site directive. Each distinct backend must
+; use a unique :cache-db-path; startup rejects shared directories because LMDB
+; cache keys are not namespaced by site.)
 
 ; Maximum size of the cache database.
 ; On platforms that don't support sparse files, you may want to reduce this

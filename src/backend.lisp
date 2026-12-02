@@ -4,7 +4,7 @@
 	#:lw2.async-buffer)
   (:import-from #:alexandria-2 #:subseq*)
   (:import-from #:collectors #:with-collector)
-  (:import-from #:lw2.user-context #:*current-auth-token* #:user-bot-p)
+  (:import-from #:lw2.user-context #:*current-auth-token* #:*current-userid* #:user-bot-p)
   (:reexport #:lw2.backend-modules)
   (:export #:*use-alignment-forum*
 	   #:*graphql-uri-hook*
@@ -550,8 +550,15 @@
           (funcall fn)))
       args)))
 
+(defun cache-update-buffer-key (cache-db cache-key)
+  (list *current-backend* cache-db cache-key))
+
 (defun ensure-cache-update-thread (query cache-db cache-key decoder)
-  (let ((key (format nil "~A-~A" cache-db cache-key))
+
+  ;; Background refreshes are process-global, while the LMDB databases they
+  ;; populate are backend-local.  Include the backend identity so two sites
+  ;; cannot join the same in-flight refresh and consume each other's result.
+  (let ((key (cache-update-buffer-key cache-db cache-key))
 	new-buffer)
     (labels ((background-fn ()
 	       (unwind-protect
@@ -1289,45 +1296,66 @@
   (backend-ea-forum
    ""))
 
-(define-cache-database 'backend-lw2-legacy "comment-markdown-source" "post-markdown-source")
+(define-cache-database 'backend-lw2-legacy "comment-markdown-source-v2" "post-markdown-source-v2")
 
 (defun markdown-source-db-name (target-type)
-  (ecase target-type (:comment "comment-markdown-source") (:post "post-markdown-source")))
+  (ecase target-type (:comment "comment-markdown-source-v2") (:post "post-markdown-source-v2")))
 
 (defun markdown-source-html-version (html-body)
   (base64:usb8-array-to-base64-string (hash-string (dereference-text html-body))))
 
+(defun markdown-source-cache-key (id)
+  "Return a cache key scoped to the authenticated viewer.
+
+Raw editor source may contain drafts or collaboration markup which is absent
+from the public rendered HTML.  A global key consisting only of the document
+ID therefore crosses an authorization boundary."
+  (when (and (boundp '*current-userid*) *current-userid*)
+    (format nil "~D:~A:~A" (length *current-userid*) *current-userid* id)))
+
 (define-backend-function markdown-source (target-type id version)
   (backend-lw2-modernized
-   (let ((db-name (markdown-source-db-name target-type))
-	 (version (markdown-source-html-version version)))
+   (let* ((db-name (markdown-source-db-name target-type))
+	  (fallback (dereference-text version))
+	  (version (markdown-source-html-version version))
+	  (cache-key (markdown-source-cache-key id)))
      (or
-      (if-let ((cache-data (cache-get db-name id :value-type :lisp)))
+
+      ;; An unauthenticated request must never read or populate the source
+      ;; cache.  Authorization-sensitive callers additionally check document
+      ;; ownership before reaching this function.
+      (and cache-key
+	   (if-let ((cache-data (cache-get db-name cache-key :value-type :lisp)))
 	      (alist-bind ((cached-version simple-string :version)
 			   (markdown simple-string))
 			  cache-data
 			  (when (string= version cached-version)
-			    markdown)))
-      (trivia:ematch (lw2-graphql-query (lw2-query-string target-type :single
-							  (alist :document-id id)
-							  :fields '(:html-body (:contents :markdown)))
-					:auth-token *current-auth-token*)
-		     ((trivia:alist (:html-body . html-body)
-				    (:contents . (assoc :markdown markdown)))
-		      (cache-put db-name id (alist :version (markdown-source-html-version html-body)
-						   :markdown markdown)
-				 :value-type :lisp)
-		      markdown))
-      (dereference-text version)
+			    markdown))))
+      (and cache-key
+	   (boundp '*current-auth-token*)
+	   *current-auth-token*
+	   (trivia:ematch (lw2-graphql-query (lw2-query-string target-type :single
+							   (alist :document-id id)
+							   :fields '(:html-body (:contents :markdown)))
+					 :auth-token *current-auth-token*)
+		      ((trivia:alist (:html-body . html-body)
+				     (:contents . (assoc :markdown markdown)))
+		       (cache-put db-name cache-key (alist :version (markdown-source-html-version html-body)
+							 :markdown markdown)
+			  :value-type :lisp)
+		       markdown)))
+      fallback
       ""))))
 
 (define-backend-function (setf markdown-source) (markdown target-type id version)
   (backend-lw2-modernized
-   (let ((version (markdown-source-html-version version)))
-     (cache-put (markdown-source-db-name target-type)
-		id
-		(alist :version version :markdown markdown)
-		:value-type :lisp))
+   (let ((version (markdown-source-html-version version))
+	 (cache-key (markdown-source-cache-key id)))
+     (when cache-key
+       (cache-put (markdown-source-db-name target-type)
+		  cache-key
+		  (alist :version version :markdown markdown)
+		  :value-type :lisp)))
    markdown))
 
 (defun get-elicit-question-title (question-id)

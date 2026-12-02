@@ -9,9 +9,9 @@ Upstream compatibility review: `/workspace/ForumMagnum` revision `97094a95cf8318
 
 This was a source review plus dynamic testing of an independent local instance. All viewer, mock-backend, SSRF-target, and proof traffic used loopback addresses (principally ports 4242, 4321, 4322, and 4323). The configured GreaterWrong, LessWrong, EA Forum, and Alignment Forum services were not contacted. Upstream URLs were temporarily replaced with loopback URLs before starting the application and restored afterward. `npm audit` contacted the npm package registry only.
 
-Temporary servers, caches, logs, downloaded probe bodies, and configuration changes were removed. The repository was clean at the end of testing.
+Temporary servers, caches, logs, downloaded probe bodies, and temporary configuration changes were removed. The only remaining changes are the documented remediations and regression tests on the `security-audit` branch.
 
-No CVE identifiers have been assigned to the application findings below. GW-01 through GW-03 and GW-10 through GW-12 are credible CVE candidates and should be privately coordinated with the maintainer/CNA before public disclosure.
+No CVE identifiers have been assigned to the application findings below. GW-01 through GW-03, GW-10 through GW-13, and the related ForumMagnum revision-field finding are credible CVE candidates and should be privately coordinated with the maintainers/CNA before public disclosure.
 
 ## Executive summary
 
@@ -23,6 +23,10 @@ No CVE identifiers have been assigned to the application findings below. GW-01 t
 | GW-10 | High | Fixed and regression-tested on this branch; baseline dynamically confirmed | Stored XSS through raw notification messages |
 | GW-11 | High | Dynamically confirmed; upstream write path code-confirmed | Reflected and stored XSS through the RSS toolbar title |
 | GW-12 | High | Renderer dynamically confirmed; upstream write path code-confirmed | Stored click-triggered XSS through `javascript:` link-post URLs |
+| GW-13 | High | Fixed and regression-tested on this branch; baseline dynamically confirmed | Public disclosure of cached raw post editor source |
+| GW-14 | Medium | Fixed and regression-tested on this branch; baseline dynamically confirmed | Cross-site cache poisoning through shared background refresh buffers |
+| GW-15 | High/config-dependent | Fixed and regression-tested on this branch; baseline dynamically confirmed | Complete cache namespace collapse when sites share an LMDB path |
+| FM-01 | High | Upstream co-finding; code and conversion behavior confirmed locally | Guest-readable revision derivatives bypass private `originalContents` filtering |
 | GW-04 | High | Code-confirmed | Image proxy permits disk/thread/resource exhaustion |
 | GW-05 | Medium | Dynamically confirmed, conditional delivery | Cookie-tossing XSS through theme cookies |
 | GW-06 | Medium | Code-confirmed, OAuth configuration only | OAuth login CSRF due to missing state validation |
@@ -233,6 +237,74 @@ Recommended remediation:
 - Reject control characters, backslash-confused URLs, and dangerous/unknown schemes after parsing with a standards-conformant URL parser.
 - Add regression tests for mixed-case, whitespace/control-character, entity-encoded, and percent-encoded `javascript:` variants.
 
+### GW-13: Public disclosure of cached raw post editor source
+
+Severity: High; provisional CVSS 3.1: 7.5 (`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`)
+CWE: CWE-200 (Exposure of Sensitive Information) and CWE-862 (Missing Authorization)
+
+Remediation status: fixed and regression-tested on the `security-audit` branch.
+
+The audited baseline exposed `/edit-post?post-id=...` without a viewer-side authorization check (`lw2.lisp`, baseline lines 1385-1408). Its `markdown-source` helper checked a persistent LMDB entry keyed only by post ID before making any authenticated backend request (`src/backend.lisp`, baseline lines 1292-1331). Once an author opened or saved an edit form, a later guest or unrelated user requesting the same edit URL could receive the cached source without the backend being consulted.
+
+Raw editor source is not equivalent to the public post body. It can include unpublished source, collaboration comments, and track-change markup which the public HTML deliberately removes. The local proof used an independent synthetic backend and separate authenticated/guest requests:
+
+```text
+author request: populated post-markdown-source for the target post
+guest request:  returned source containing <ins>PRIVATE SUGGESTION</ins>
+backend requests during guest retrieval: 0
+```
+
+The fix has three layers:
+
+- `/edit-post` now rejects guests and unrelated users before requesting raw source, while retaining access for the primary author and listed coauthors (`lw2.lisp:1385-1408`).
+- Editor-source storage uses new versioned database names and keys which include the authenticated user identity; guests have no source-cache key, so old globally keyed entries are unreachable (`src/backend.lisp:1307-1358`).
+- Unauthenticated calls no longer query the backend's raw `contents.markdown` field and instead fall back to the already-public rendered body.
+
+`tests/security-hardening.lisp` covers author/coauthor/outsider decisions and verifies that guest, owner, and unrelated-user cache keys cannot alias.
+
+#### Related upstream issue FM-01
+
+The installed ForumMagnum source contains an independent disclosure which made the GreaterWrong boundary especially dangerous. `Revision.originalContents` explicitly calls `getOriginalContents` because track-change suggestions can be private (`packages/lesswrong/lib/collections/revisions/newSchema.ts:195-225`). However, the guest-readable `markdown`, `agentMarkdown`, `agentMarkdownExcerpt`, and `ckEditorMarkup` sibling resolvers derive their output directly from the unfiltered parent object's `originalContents` (`newSchema.ts:238-275`). GraphQL field resolution therefore bypasses the privacy transform applied by the `originalContents` field resolver.
+
+The public HTML conversion strips `<ins>` content and unwraps `<del>` content (`packages/lesswrong/server/editor/conversionUtils.ts:1008-1045`), while a local call to `dataToMarkdown` preserved the suggested text (`conversionUtils.ts:1115-1128`). No deployed ForumMagnum service was contacted.
+
+GreaterWrong no longer exposes this through its edit route after the GW-13 fix. ForumMagnum itself should make every derived field call the same access-aware `getOriginalContents` helper, then add guest/author/collaborator tests containing rejected and accepted suggestions. That upstream source tree was reviewed but not modified by this GreaterWrong branch.
+
+### GW-14: Cross-site cache poisoning through shared background refresh buffers
+
+Severity: Medium
+CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization) and CWE-345 (Insufficient Verification of Data Authenticity)
+
+Remediation status: fixed and regression-tested on the `security-audit` branch.
+
+`*background-cache-update-buffers*` is process-global. In the baseline, `ensure-cache-update-thread` identified an in-flight refresh using only a formatted database name and cache key. The backend/site identity was omitted. Two configured sites requesting the same logical key concurrently could therefore join one buffer even though their LMDB environments and upstream queries were different.
+
+A local two-backend proof used separate LMDB paths and simultaneous requests for the same cache key:
+
+```text
+same-buffer=T
+site-b-result=("SITE-A-DATA" ...)
+site-a-result=("SITE-A-DATA" ...)
+site-b-query-ran=NIL
+```
+
+The directly reviewed cached calls are anonymous/public, so this was confirmed as cross-site content-origin confusion and cache poisoning rather than a private-data leak. The result could still cause one configured forum's content to be served and persisted under another forum's cache namespace, with a narrow race window and a conspicuous wrong-site response.
+
+The refresh key is now `(backend, database, cache-key)`, matching the already backend-scoped parsed-result cache (`src/backend.lisp:553-572`). The regression test verifies that otherwise identical refreshes for distinct backend objects cannot share a key.
+
+### GW-15: Complete cache namespace collapse when sites share an LMDB path
+
+Severity: High/config-dependent
+CWE: CWE-668 (Exposure of Resource to Wrong Sphere) and CWE-653 (Improper Isolation or Compartmentalization)
+
+Remediation status: fixed and regression-tested on the `security-audit` branch.
+
+The example configuration advertises multiple `define-site` directives, but the baseline neither documented nor enforced a unique `:cache-db-path`. `get-current-environment` intentionally reused an LMDB environment whenever the configured path string matched. LMDB database names and keys have no backend or site namespace, so two different backends configured with one path shared every cache, including public content, user lookup data, bearer-token mappings, and raw editor source.
+
+The local proof created two independent backend objects with the same temporary directory. The second backend read values inserted under the first backend's `auth-token-to-userid`, username, and Markdown-source keys, and both backends held the same environment object. This required no external traffic.
+
+The fix canonicalizes every configured cache directory after it is created and aborts initialization if distinct backend instances resolve to the same physical path (`src/lmdb.lisp:108-152`). This catches relative/absolute aliases and symlink aliases, while still allowing two site aliases to deliberately share the exact same backend object. `config-example.lisp` now documents the invariant. Regression tests cover canonical-path collision rejection and the allowed same-backend alias case.
+
 ### GW-04: Image proxy resource exhaustion
 
 Severity: High
@@ -340,7 +412,9 @@ Recommended remediation: strip forwarding headers at the edge and accept them on
 
 - Conversation `to` and `subject` query values were HTML-attribute escaped by the template engine in a local response.
 - Normal page/component state-changing routes receive CSRF checks from `make-binding-form`; `/push/register` is the notable direct-handler exception.
-- Authenticated post/user requests bypass the shared anonymous response caches, so the reviewed cache paths did not show a direct private-to-public cache leak.
+- Authenticated post/user responses bypass the shared anonymous HTTP response caches. The separate raw editor-source cache was the exception documented in GW-13.
+- ForumMagnum's conversation, message, notification, draft, and mutation access filters rejected cross-user access in the reviewed paths. No direct-message read, posting-as-another-user, or account-impersonation IDOR was demonstrated. GreaterWrong's profile and conversation handlers should still add viewer-side ownership checks as defense in depth rather than depending exclusively on backend enforcement.
+- The additional pass over hand-built HTML did not identify a new independently exploitable sink beyond GW-10 through GW-12 and the already documented sanitizer/cookie paths. Context-specific encoding remains inconsistent and should continue to be migrated to structured HTML construction.
 - No command-injection path was found in image subprocess argument construction; filenames passed to ImageMagick are hash-derived rather than attacker-selected shell strings.
 - No production-site or production-backend test was performed.
 
@@ -351,5 +425,6 @@ Recommended remediation: strip forwarding headers at the edge and accept them on
 3. Fix GW-10/GW-11/GW-12 by encoding notification and toolbar text and enforcing a safe link-post URL scheme policy; then rotate potentially exposed authentication tokens.
 4. Replace `clean-html` with a strict allowlist sanitizer and deploy CSP.
 5. Fix OAuth state validation and security-cookie attributes.
-6. Upgrade and retest the JavaScript dependency tree.
-7. Coordinate private disclosure and request CVE assignment for the confirmed, affected release range.
+6. Deploy GW-13 through GW-15, verify that every configured backend has a unique cache path, and coordinate FM-01 with the ForumMagnum maintainers.
+7. Upgrade and retest the JavaScript dependency tree.
+8. Coordinate private disclosure and request CVE assignment for the confirmed, affected release range.

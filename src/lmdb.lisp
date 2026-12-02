@@ -105,6 +105,25 @@
 	:test #'string=
 	:key (lambda (site) (backend-cache-db-path (site-backend site)))))
 
+(defun canonical-cache-db-path (path)
+  (namestring (truename (uiop:ensure-directory-pathname path))))
+
+(defun validate-unique-cache-db-paths (sites)
+  "Reject cache directories shared by distinct backend instances.
+
+LMDB has no site namespace.  Sharing an environment therefore aliases every
+cache key, including authentication and raw editor-source records."
+  (let ((backends-by-path (make-hash-table :test #'equal)))
+    (dolist (site sites)
+      (let* ((backend (site-backend site))
+	     (path (canonical-cache-db-path (backend-cache-db-path backend))))
+	(multiple-value-bind (existing-backend present-p)
+	    (gethash path backends-by-path)
+	  (when (and present-p (not (eq existing-backend backend)))
+	    (error "Cache database directory ~S is configured for multiple backend instances. Each backend must have a unique :cache-db-path."
+		   path))
+	  (setf (gethash path backends-by-path) backend))))))
+
 (defun close-unused-environments ()
   (with-write-lock (*db-environments-rwlock*)
     (let ((old-environments *db-environments*))
@@ -130,6 +149,7 @@
 						(lambda (site)
 						  (backend-cache-db-path (site-backend site)))
 						lmdb-cache-sites))
+	(validate-unique-cache-db-paths lmdb-cache-sites)
 	(dolist (site lmdb-cache-sites)
 	  (if-let (existing-environment (find-environment-with-path (backend-cache-db-path (site-backend site)) *db-environments*))
 	      (progn
