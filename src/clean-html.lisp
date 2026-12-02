@@ -324,6 +324,169 @@
            (dynamic-extent args))
   (apply #'class-is-not (plump:parent node) args))
 
+(defparameter *safe-html-tags*
+  '("a" "abbr" "aside" "b" "bdi" "bdo" "blockquote" "br" "caption"
+    "center" "cite" "code" "col" "colgroup" "dd" "del" "details" "dfn"
+    "div" "dl" "dt" "em" "figcaption" "figure" "h1" "h2" "h3" "h4"
+    "h5" "h6" "hr" "i" "img" "ins" "kbd" "li" "main" "mark" "nav"
+    "ol" "p" "pre" "q" "rp" "rt" "ruby" "s" "samp" "section" "small"
+    "span" "strong" "sub" "summary" "sup" "table" "tbody" "td" "tfoot"
+    "th" "thead" "time" "tr" "u" "ul" "var" "wbr"))
+
+(defparameter *html-tags-with-dangerous-contents*
+  '("applet" "base" "embed" "frame" "frameset" "iframe" "link" "math"
+    "meta" "noembed" "noframes" "noscript" "object" "portal" "script"
+    "style" "svg" "template" "xmp"))
+
+(defparameter *safe-css-properties*
+  '("background-color"
+    "border" "border-bottom" "border-bottom-color" "border-bottom-style"
+    "border-bottom-width" "border-color" "border-left" "border-left-color"
+    "border-left-style" "border-left-width" "border-radius" "border-right"
+    "border-right-color" "border-right-style" "border-right-width"
+    "border-style" "border-top" "border-top-color" "border-top-style"
+    "border-top-width" "border-width" "color" "display" "float" "font-size"
+    "font-style" "font-weight" "height" "letter-spacing" "line-height"
+    "list-style-position" "list-style-type" "margin"
+    "margin-bottom" "margin-left" "margin-right" "margin-top" "max-height"
+    "max-width" "min-height" "min-width" "opacity" "overflow"
+    "overflow-wrap" "padding" "padding-bottom" "padding-left"
+    "padding-right" "padding-top" "text-align" "text-decoration"
+    "text-indent" "text-transform" "vertical-align" "white-space" "width"
+    "word-break" "word-spacing" "word-wrap"))
+
+(defun safe-html-tag-p (tag)
+  (or (member tag *safe-html-tags* :test #'string-equal)
+      (ppcre:scan "^mjx-[a-z0-9-]+$" tag)))
+
+(defun safe-css-value-p (value)
+  (and (notany (lambda (char)
+                 (let ((code (char-code char)))
+                   (or (< code 32) (= code 127))))
+               value)
+       ;; A backslash can hide any of the following tokens with CSS escapes.
+       (not (find #\\ value))
+       ;; Keep network-bearing and parser-breaking punctuation out even when a
+       ;; browser introduces a new CSS image function we do not know about.
+       (ppcre:scan "\\A[-+.,%#()/ a-zA-Z0-9]*\\z" value)
+       (not (ppcre:scan "/\\*|\\*/" value))
+       (not (ppcre:scan
+             "(?i)(?:url\\s*\\(|expression\\s*\\(|@import|javascript\\s*:|vbscript\\s*:|data\\s*:|behavior\\s*:|-moz-binding|var\\s*\\()"
+             value))))
+
+(defun sanitize-inline-style (style)
+  (let ((safe-rules nil))
+    (dolist (rule (ppcre:split "\\s*;\\s*" style :sharedp t))
+      (when-let ((colon (position #\: rule)))
+        (let ((property
+                (string-downcase
+                 (string-trim '(#\Space #\Tab #\Newline #\Return)
+                              (subseq rule 0 colon))))
+              (value
+                (string-trim '(#\Space #\Tab #\Newline #\Return)
+                             (subseq rule (1+ colon)))))
+          (when (and (member property *safe-css-properties* :test #'string=)
+                     (plusp (length value))
+                     (safe-css-value-p value))
+            (push (format nil "~A:~A" property value) safe-rules)))))
+    (when safe-rules
+      (format nil "~{~A~^;~};" (nreverse safe-rules)))))
+
+(defun safe-data-id-p (value)
+  (and (<= (length value) 128)
+       (ppcre:scan "\\A[a-zA-Z0-9_-]+\\z" value)))
+
+(defun safe-html-attribute-p (tag attribute value)
+  (or
+   (member attribute
+           '("class" "dir" "id" "lang" "role" "title")
+           :test #'string-equal)
+   (ppcre:scan "^aria-[a-z0-9-]+$" attribute)
+   (and (ppcre:scan "^mjx-[a-z0-9-]+$" tag)
+        (ppcre:scan "^data-semantic-[a-z0-9-]+$" attribute))
+   (cond
+     ((string-equal attribute "data-elicit-id")
+      (and (member tag '("blockquote" "center" "div" "p") :test #'string-equal)
+           (safe-data-id-p value)))
+     ((string-equal attribute "data-iframe-widget-id")
+      (and (string-equal tag "div") (safe-data-id-p value)))
+     ((string-equal attribute "data-footnote-id")
+      (safe-data-id-p value))
+     ((string-equal attribute "data-model-name")
+      (and (<= (length value) 256)
+           (notany (lambda (char) (< (char-code char) 32)) value))))
+   (cond
+     ((string-equal tag "a")
+      (cond
+        ((string-equal attribute "href") (safe-link-p value))
+        ((member attribute '("name" "rel") :test #'string-equal) t)
+        ((string-equal attribute "target")
+         (member value '("_blank" "_self") :test #'string-equal))))
+     ((string-equal tag "img")
+      (cond
+        ((string-equal attribute "src") (safe-link-p value :image))
+        ((member attribute '("alt" "height" "width") :test #'string-equal) t)))
+     ((member tag '("blockquote" "q") :test #'string-equal)
+      (and (string-equal attribute "cite") (safe-link-p value)))
+     ((string-equal tag "ol")
+      (member attribute '("reversed" "start" "type") :test #'string-equal))
+     ((string-equal tag "li") (string-equal attribute "value"))
+     ((member tag '("td" "th") :test #'string-equal)
+      (member attribute '("colspan" "headers" "rowspan" "scope")
+              :test #'string-equal))
+     ((member tag '("col" "colgroup") :test #'string-equal)
+      (string-equal attribute "span"))
+     ((string-equal tag "time") (string-equal attribute "datetime"))
+     ((string-equal tag "details") (string-equal attribute "open")))))
+
+(defun sanitize-html-attributes (node)
+  (let ((tag (plump:tag-name node)))
+    (dolist (attribute (alexandria:hash-table-alist (plump:attributes node)))
+      (let ((name (car attribute))
+            (value (cdr attribute)))
+        (cond
+          ((string-equal name "style")
+           (let ((safe-style (and value (sanitize-inline-style value))))
+             (if safe-style
+                 (setf (plump:attribute node name) safe-style)
+                 (plump:remove-attribute node name))))
+          ((not (and value (safe-html-attribute-p tag name value)))
+           (plump:remove-attribute node name)))))
+    (when (and (string-equal tag "a")
+               (string-equal (plump:attribute node "target") "_blank"))
+      (setf (plump:attribute node "rel") "noopener noreferrer"))))
+
+(defun flatten-html-element (node)
+  (let ((parent (plump:parent node)))
+    (when parent
+      (loop for child across (copy-seq (plump:children node))
+            do (plump:remove-child child)
+               (setf (plump:parent child) parent)
+               (plump:insert-before node child))
+      (plump:remove-child node))))
+
+(defun sanitize-html-dom (root)
+  (labels ((walk (node)
+             (when (plump:nesting-node-p node)
+               (loop for child across (copy-seq (plump:children node))
+                     when (plump:parent child)
+                       do (typecase child
+                            (plump:element
+                             (let ((tag (string-downcase (plump:tag-name child))))
+                               (cond
+                                 ((member tag *html-tags-with-dangerous-contents*
+                                          :test #'string=)
+                                  (plump:remove-child child))
+                                 ((safe-html-tag-p tag)
+                                  (sanitize-html-attributes child)
+                                  (walk child))
+                                 (t
+                                  (walk child)
+                                  (flatten-html-element child)))))
+                            (plump:nesting-node (walk child)))))))
+    (walk root))
+  root)
+
 (defun clean-dom-text (root)
   (handler-bind
     (((or plump:invalid-xml-character plump:discouraged-xml-character) #'abort))
@@ -489,7 +652,10 @@
 
 (define-lmdb-memoized extract-excerpt 'lw2.backend-modules:backend-lmdb-cache
   (:sources ("src/clean-html.lisp")) (in-html)
-  (let ((root (plump:parse (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page) in-html)))
+  (let ((root (sanitize-html-dom
+	       (plump:parse
+		(string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page)
+			     in-html))))
 	(chars 0)
 	(need-space nil))
     (with-output-to-string (out-stream)
@@ -748,8 +914,11 @@
       (((or plump:invalid-xml-character plump:discouraged-xml-character) #'abort))
       (alexandria:if-let
 	(override (gethash post-id *html-overrides*))
-	(funcall override) 
-	(let ((root (plump:parse (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page) in-html)))
+	(funcall override)
+	(let ((root (sanitize-html-dom
+		     (plump:parse
+		      (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page)
+				   in-html))))
 	      (contents nil)
 	      (section-count 0)
 	      (min-header-level 6) 
@@ -775,7 +944,10 @@
 			  (text (plump:text node)))
 		      (cond
 			((not href)
-			 (move-children-out-of-node node :keep t))
+			 (move-children-out-of-node
+			  node
+			  :keep (or (nonempty-string (plump:attribute node "name"))
+				    (nonempty-string (plump:attribute node "id")))))
 			((or
 			  (and (ppcre:scan "^\s*https?://" text)
 			       (not (find #\HORIZONTAL_ELLIPSIS text)))
@@ -937,19 +1109,23 @@
 		       (when href
 			 (let* ((href (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page) href))
 				(href (string-left-trim "*" href)) ; for https://www.greaterwrong.com/posts/c8khnHoRTSGjmHLLf/
-				(href (if (ppcre:scan "^(?:(?:[a-z]+:)?//|/|#)" href) href (format nil "http://~A" href)))
-				(href (or (with-direct-link (presentable-link href)) href)))
-			   (when href
-			     (setf (plump:attribute node "href") href)
-			     (when *link-hook*
-			       (log-and-ignore-errors
-				(funcall *link-hook* href)))
-			     (create-dynamic-call node 'lw2.dynamic-link:dynamic-link
-						  href
-						  (alexandria:hash-table-alist (plump:attributes node))
-						  (with-output-to-string (stream)
-						    (loop for e across (plump:children node)
-							  do (plump:serialize e stream)))))))))
+				(href (if (ppcre:scan "(?i)^(?:[a-z][a-z0-9+.-]*:|//|/|#)" href)
+					  href
+					  (format nil "http://~A" href)))
+				(href (with-direct-link (presentable-link href))))
+			   (if href
+			       (progn
+				 (setf (plump:attribute node "href") href)
+				 (when *link-hook*
+				   (log-and-ignore-errors
+				     (funcall *link-hook* href)))
+				 (create-dynamic-call node 'lw2.dynamic-link:dynamic-link
+						      href
+						      (alexandria:hash-table-alist (plump:attributes node))
+						      (with-output-to-string (stream)
+							(loop for e across (plump:children node)
+							      do (plump:serialize e stream)))))
+			       (plump:remove-attribute node "href"))))))
 		    ((tag-is node "img")
 		     (let ((width (ignore-errors (parse-integer (plump:attribute node "width"))))
 			   (height (ignore-errors (parse-integer (plump:attribute node "height")))))
@@ -996,15 +1172,18 @@
 		       (setf (plump:tag-name node) "p")
 		       (add-element-style node "text-align" "center"))
 		     (when-let ((question-id (plump:attribute node "data-elicit-id")))
-		       (when-let* ((question-title (lw2.backend::get-elicit-question-title question-id))
-				   (links (plump:get-elements-by-tag-name node "a"))
-				   (text-node (plump:first-child (first links))))
+		       (when-let* ((question-title
+				     (log-and-ignore-errors
+				       (lw2.backend::get-elicit-question-title question-id)))
+				   (link (first (plump:get-elements-by-tag-name node "a")))
+				   (text-node (plump:first-child link)))
 			 (setf (plump:text text-node) question-title))
 		       (let ((target node))
-			 (dotimes (n 2)
-			   (when (not (plump:root-p (plump:parent target)))
-			     (setf target (plump:parent target)))
-			   (create-dynamic-call target 'lw2.elicit-predictions::render-elicit-block question-id))))
+			 (loop repeat 2 do
+			   (let ((parent (plump:parent target)))
+			     (when (and parent (not (plump:root-p parent)))
+			       (setf target parent))))
+			 (create-dynamic-call target 'lw2.elicit-predictions::render-elicit-block question-id)))
 		     (when (and (direct-class-is node "llm-content-block")
 				(not (nonempty-string (plump:attribute node "data-model-name"))))
 		       (setf (plump:attribute node "data-model-name") "AI-generated"))

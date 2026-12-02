@@ -8,6 +8,20 @@
 
 (sb-ext:defglobal *image-convert-semaphore* (sb-thread:make-semaphore :count 2))
 
+(defparameter *maximum-image-download-bytes* (* 16 1024 1024))
+(defparameter *maximum-image-convert-bytes* (* 8 1024 1024))
+
+(defparameter *safe-image-mime-types*
+  '("image/avif" "image/bmp" "image/gif" "image/heic" "image/heif"
+    "image/jpeg" "image/png" "image/tiff" "image/vnd.microsoft.icon"
+    "image/webp" "image/x-icon" "image/x-ms-bmp"))
+
+(define-condition image-download-rejected (error)
+  ((reason :initarg :reason :reader image-download-rejected-reason))
+  (:report (lambda (condition stream)
+             (format stream "Image download rejected: ~A"
+                     (image-download-rejected-reason condition)))))
+
 (defmacro run-program (program-args &rest lisp-args)
   `(sb-sys:with-deadline (:seconds 60)
      (uiop:run-program (append *wrapper-program* (list ,@program-args)) ,@lisp-args)))
@@ -17,10 +31,14 @@
 
 (defun image-statistics (image-filename)
   (let* ((result (with-semaphore (*image-convert-semaphore*)
-		   (run-program ("convert" image-filename "-format" "%w %h %[orientation]\\n" "info:")
+		   (run-program ("convert" "-limit" "memory" "256MiB"
+				   "-limit" "map" "512MiB"
+				   "-limit" "disk" "1GiB"
+				   "-limit" "area" "250MP"
+				   image-filename "-format" "%w %h %[orientation]\\n" "info:")
 				:output (lambda (stream)
 					  (destructuring-bind (&optional width height orientation) (split-sequence #\Space (read-line stream))
-					    (when (ppcre:scan "^(?:Right|Left)" orientation)
+					    (when (and orientation (ppcre:scan "^(?:Right|Left)" orientation))
 					      (rotatef width height))
 					    (let ((animation-frames 1))
 					      (iter (while (read-line stream nil))
@@ -63,7 +81,11 @@
 	(total-pixels 0)
 	(total-brightness 0.0d0))
     (with-semaphore (*image-convert-semaphore*)
-      (run-program ("convert" image-filename "-format" "%c" "histogram:info:")
+      (run-program ("convert" "-limit" "memory" "256MiB"
+			      "-limit" "map" "512MiB"
+			      "-limit" "disk" "1GiB"
+			      "-limit" "area" "250MP"
+			      image-filename "-format" "%c" "histogram:info:")
 		   :output (lambda (stream)
 			     (iterate (for line next (read-line stream nil))
 				      (while line)
@@ -90,17 +112,169 @@
 
 (defun invert-image (input output)
   (with-semaphore (*image-convert-semaphore*)
-    (run-program ("convert" input "-colorspace" "Lab" "-channel" "R" "-negate" "-gamma" "2.2" "-colorspace" "sRGB" output))))
+    (run-program ("convert" "-limit" "memory" "256MiB"
+			    "-limit" "map" "512MiB"
+			    "-limit" "disk" "1GiB"
+			    "-limit" "area" "250MP"
+			    input "-colorspace" "Lab" "-channel" "R" "-negate"
+			    "-gamma" "2.2" "-colorspace" "sRGB" output))))
+
+(defun image-uri-allowed-p (uri)
+  (and (stringp uri)
+       (handler-case
+	   (let* ((parsed-uri (quri:uri uri))
+		  (scheme (quri:uri-scheme parsed-uri))
+		  (port (quri:uri-port parsed-uri)))
+	     (and (quri:uri-host parsed-uri)
+		  (not (quri:uri-userinfo parsed-uri))
+		  (or (and (string-equal scheme "http") (= port 80))
+		      (and (string-equal scheme "https") (= port 443)))))
+	 (error () nil))))
+
+(defun public-ip-address-p (address)
+  (case (length address)
+    (4
+     (let ((a (aref address 0))
+	   (b (aref address 1)))
+       (not (or (= a 0)
+		(= a 10)
+		(= a 127)
+		(and (= a 100) (<= 64 b 127))
+		(and (= a 169) (= b 254))
+		(and (= a 172) (<= 16 b 31))
+		(and (= a 192) (= b 0))
+		(and (= a 192) (= b 168))
+		(and (= a 198) (<= 18 b 19))
+		(and (= a 198) (= b 51) (= (aref address 2) 100))
+		(and (= a 203) (= b 0) (= (aref address 2) 113))
+		(>= a 224)))))
+    (16
+     (labels ((zero-prefix-p (end)
+		(every #'zerop (subseq address 0 end)))
+	      (ipv4-tail-public-p ()
+		(public-ip-address-p (subseq address 12 16))))
+       (not (or (every #'zerop address)
+		(and (zero-prefix-p 15) (= (aref address 15) 1))
+		(= (logand (aref address 0) #xfe) #xfc)
+		(and (= (aref address 0) #xfe)
+		     (not (zerop (logand (aref address 1) #x80))))
+		(= (aref address 0) #xff)
+		(and (= (aref address 0) #x20) (= (aref address 1) #x01)
+		     (= (aref address 2) #x0d) (= (aref address 3) #xb8))
+		(and (zero-prefix-p 10)
+		     (= (aref address 10) #xff) (= (aref address 11) #xff)
+		     (not (ipv4-tail-public-p)))
+		(and (zero-prefix-p 12)
+		     (not (ipv4-tail-public-p)))
+		(and (= (aref address 0) #x00) (= (aref address 1) #x64)
+		     (= (aref address 2) #xff) (= (aref address 3) #x9b)
+		     (every #'zerop (subseq address 4 12))
+		     (not (ipv4-tail-public-p)))
+		(and (= (aref address 0) #x20) (= (aref address 1) #x02)
+		     (not (public-ip-address-p (subseq address 2 6))))))))
+    (otherwise nil)))
+
+(defun assert-public-image-uri (uri)
+  (unless (image-uri-allowed-p uri)
+    (error 'image-download-rejected :reason "only absolute HTTP(S) URLs on their default ports are allowed"))
+  (let* ((parsed-uri (quri:uri uri))
+	 (host (string-right-trim "." (quri:uri-host parsed-uri))))
+    (when (or (and (not (find #\. host)) (not (find #\: host)))
+	      (ppcre:scan "(?i)(?:^|\\.)(?:localhost|local|internal)$" host))
+      (error 'image-download-rejected :reason "local hostnames are not allowed"))
+    (let ((addresses
+	    (handler-case (usocket:get-hosts-by-name host)
+	      (error () nil))))
+      (unless (and addresses (every #'public-ip-address-p addresses))
+	(error 'image-download-rejected :reason "the hostname does not resolve exclusively to public addresses"))
+      (values uri addresses))))
+
+(defun open-pinned-image-connection (uri address)
+  (let* ((parsed-uri (quri:uri uri))
+	 (host (quri:uri-host parsed-uri))
+	 (socket (usocket:socket-connect address (quri:uri-port parsed-uri)
+					 :timeout 30
+					 :element-type '(unsigned-byte 8)))
+	 (stream (usocket:socket-stream socket)))
+    (if (string-equal (quri:uri-scheme parsed-uri) "https")
+	(handler-case
+	    (dexador.backend.usocket::make-ssl-stream
+	     stream nil nil nil nil host nil)
+	  (error (condition)
+	    (close stream)
+	    (error condition)))
+	stream)))
+
+(defun open-public-image-stream (uri &optional (redirects-left 5))
+  (multiple-value-bind (uri addresses) (assert-public-image-uri uri)
+    ;; Connect to the address we inspected.  Letting the HTTP client resolve
+    ;; HOST again would leave a DNS-rebinding gap between validation and use.
+    (let ((connection (open-pinned-image-connection uri (first addresses))))
+      (multiple-value-bind (stream status headers)
+	  (dex:get uri :stream connection :want-stream t :force-binary t
+		   :keep-alive nil :use-connection-pool nil :proxy nil
+		   :max-redirects 0 :connect-timeout 30 :read-timeout 30
+		   :headers '((:accept . "image/*,*/*")))
+	(cond
+	  ((<= 200 status 299)
+	   (values stream headers))
+	  ((and (member status '(301 302 303 307 308))
+		(plusp redirects-left)
+		(gethash "location" headers))
+	   (let ((redirect-uri
+		   (quri:render-uri
+		    (quri:merge-uris (quri:uri (gethash "location" headers))
+				     (quri:uri uri)))))
+	     (close stream)
+	     (open-public-image-stream redirect-uri (1- redirects-left))))
+	  (t
+	   (close stream)
+	   (error 'image-download-rejected
+		  :reason (format nil "unexpected HTTP status ~D" status))))))))
+
+(defun copy-image-stream (input output)
+  (let ((buffer (make-array 65536 :element-type '(unsigned-byte 8)))
+	(total 0))
+    (loop for count = (read-sequence buffer input)
+	  while (plusp count)
+	  do (incf total count)
+	     (when (> total *maximum-image-download-bytes*)
+	       (error 'image-download-rejected
+		      :reason (format nil "the response exceeds ~D bytes"
+				      *maximum-image-download-bytes*)))
+	     (write-sequence buffer output :end count))
+    total))
 
 (defun download-file (uri target)
   (sb-sys:with-deadline (:seconds 60)
-    (with-open-file (out-stream target :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
-      (with-open-stream (in-stream (dex:get uri :want-stream t :force-binary t :keep-alive nil :connect-timeout 30 :headers '((:accept . "image/*,*/*"))))
-	(alexandria:copy-stream in-stream out-stream)))))
+    (let ((temporary-target (concatenate 'string target ".part"))
+	  (completed nil))
+      (unwind-protect
+	   (multiple-value-bind (in-stream headers) (open-public-image-stream uri)
+	     (with-open-stream (in-stream in-stream)
+	       (let ((content-length
+		       (ignore-errors
+			 (parse-integer (gethash "content-length" headers)))))
+		 (when (and content-length
+			    (> content-length *maximum-image-download-bytes*))
+		   (error 'image-download-rejected
+			  :reason (format nil "Content-Length exceeds ~D bytes"
+					  *maximum-image-download-bytes*)))
+		 (with-open-file (out-stream temporary-target :direction :output
+					    :if-exists :supersede
+					    :element-type '(unsigned-byte 8))
+		   (copy-image-stream in-stream out-stream))))
+	     (uiop:rename-file-overwriting-target temporary-target target)
+	     (setf completed t))
+	(unless completed
+	  (when (probe-file temporary-target)
+	    (delete-file temporary-target)))))))
 
 (defun download-file-with-wayback-fallback (uri target)
   (handler-case
       (download-file uri target)
+    (image-download-rejected (c)
+      (error c))
     (error (c)
       (let ((wayback-uri (lw2.legacy-archive:wayback-unmodified-url uri)))
 	(if wayback-uri
@@ -110,7 +284,7 @@
 (define-cache-database 'lw2.backend-modules:backend-lmdb-cache "dynamic-content-images" "cached-images")
 
 (sb-ext:defglobal *image-threads* (make-hash-table :test 'equal :synchronized t))
-(defparameter *current-version* 7)
+(defparameter *current-version* 8)
 
 (defun filename-to-uri (filename)
   (concatenate 'base-string "/proxy-assets/" filename))
@@ -123,27 +297,34 @@
 	 (proxy-uri (filename-to-uri filename))
 	 (pathname (uri-to-pathname proxy-uri)))
     (download-file-with-wayback-fallback uri pathname)
-    (if (with-open-file (stream pathname :element-type '(unsigned-byte 8))
-	  (< (file-length stream)
-	     (* 8 1024 1024)))
-	(let* ((image-statistics (image-statistics pathname))
-	       (inverted-uri (and (eq 1 (cdr (assoc :animation-frames image-statistics)))
-				  (image-invertible pathname)
-				  (concatenate 'base-string proxy-uri "-inverted")))
-	       (inverted-pathname (and inverted-uri (uri-to-pathname inverted-uri))))
-	  (when inverted-uri (invert-image pathname inverted-pathname))
-	  (alist* :version *current-version*
-		  :uri uri
-		  :filename filename
-		  :proxy-uri proxy-uri
-		  :inverted-uri inverted-uri
-		  image-statistics))
-	(alist :version *current-version*
-	       :uri uri
-	       :filename filename
-	       :proxy-uri proxy-uri
-	       :mime-type (mime-type pathname)
-	       :too-large t))))
+    (let ((mime-type (mime-type pathname)))
+      (unless (member mime-type *safe-image-mime-types* :test #'string-equal)
+	(delete-file pathname)
+	(error 'image-download-rejected
+	       :reason (format nil "unsupported media type ~S" mime-type)))
+      (if (with-open-file (stream pathname :element-type '(unsigned-byte 8))
+	    (< (file-length stream) *maximum-image-convert-bytes*))
+	  (let* ((image-statistics (image-statistics pathname))
+		 (inverted-uri
+		   (and (eq 1 (cdr (assoc :animation-frames image-statistics)))
+			(image-invertible pathname)
+			(concatenate 'base-string proxy-uri "-inverted")))
+		 (inverted-pathname
+		   (and inverted-uri (uri-to-pathname inverted-uri))))
+	    (when inverted-uri
+	      (invert-image pathname inverted-pathname))
+	    (alist* :version *current-version*
+		    :uri uri
+		    :filename filename
+		    :proxy-uri proxy-uri
+		    :inverted-uri inverted-uri
+		    image-statistics))
+	  (alist :version *current-version*
+		 :uri uri
+		 :filename filename
+		 :proxy-uri proxy-uri
+		 :mime-type mime-type
+		 :too-large t)))))
 
 (defun image-uri-data (uri)
   (let ((key (hash-string uri)))
@@ -177,7 +358,8 @@
 
 (defun dynamic-image (uri container-tag-name container-attributes img-attributes)
   (declare (simple-string uri container-tag-name))
-  (when (ppcre:scan "^data:" uri)
+  (unless (and (image-uri-allowed-p uri)
+	       (member container-tag-name '("div" "figure" "p") :test #'string-equal))
     (return-from dynamic-image
       (dynamic-block-original-html)))
   (let ((image-data
@@ -211,7 +393,13 @@
 		  (/ (float width)
 		     (float height))
 		  width))
-	(finish-tag container-attributes (lambda (attr) (not (string-equal attr "style"))) stream)
+	(finish-tag container-attributes
+		    (lambda (attr)
+		      (and (not (string-equal attr "style"))
+			   (or (member attr '("class" "id" "lang" "role" "title")
+				       :test #'string-equal)
+			       (ppcre:scan "^aria-[a-z0-9-]+$" attr))))
+		    stream)
 	(let ((encoded-uri (plump:encode-entities uri))
 	      (predicate (lambda (attr) (string-equal attr "alt"))))
 	  (cond

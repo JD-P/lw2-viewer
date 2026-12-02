@@ -71,3 +71,11 @@
                (:static-file "www/head.js")
                (:file "lw2" :depends-on ("src" "www/head.js" "templates"))
 	       (:file "arbital" :depends-on ("lw2"))))
+
+(asdf:defsystem :lw2-viewer/tests
+  :depends-on (:lw2-viewer)
+  :components ((:module "tests"
+		:components ((:file "sanitizer-fuzz"))))
+  :perform (test-op (operation component)
+	     (declare (ignore operation component))
+	     (uiop:symbol-call :lw2.sanitizer-fuzz :run-sanitizer-fuzz-tests)))

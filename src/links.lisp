@@ -1,6 +1,6 @@
 (uiop:define-package #:lw2.links
   (:use #:cl #:alexandria #:lw2.utils #:lw2.lmdb #:lw2.backend #:lw2.sites #:lw2.context #:lw2-viewer.config)
-  (:export #:sanitize-link
+  (:export #:sanitize-link #:safe-link-p
 	   #:match-lw1-link #:convert-lw1-link
 	   #:match-ea1-link #:convert-ea1-link
            #:match-overcomingbias-link #:convert-overcomingbias-link
@@ -13,7 +13,37 @@
 (in-package #:lw2.links)
 
 (defun sanitize-link (link)
-  (substitute #\+ #\Space (string-trim " " link)))
+  (substitute #\+ #\Space
+              (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page)
+                           link)))
+
+(defun safe-link-p (link &optional context)
+  "Return true when LINK is safe to put in an HTML URL attribute.
+
+Relative references are allowed.  Absolute image references are restricted to
+HTTP(S); ordinary links additionally allow the non-scriptable mailto, tel, and
+sms schemes.  Control characters are rejected instead of stripped because
+browsers do not all normalize them at the same stage of URL parsing."
+  (and (stringp link)
+       (plusp (length link))
+       (string= link
+                (string-trim '(#\Space #\Newline #\Tab #\Return #\Linefeed #\Page)
+                             link))
+       (notany (lambda (char)
+                 (let ((code (char-code char)))
+                   (or (< code 32) (<= 127 code 159))))
+               link)
+       (handler-case
+           (let* ((uri (quri:uri link))
+                  (scheme (quri:uri-scheme uri)))
+             (and (not (quri:uri-userinfo uri))
+                  (or (null scheme)
+                      (member scheme
+                              (if (eq context :image)
+                                  '("http" "https")
+                                  '("http" "https" "mailto" "tel" "sms"))
+                              :test #'string-equal))))
+         (error () nil))))
 
 (defun get-redirect (uri)
   (multiple-value-bind (body status headers uri)
@@ -186,26 +216,29 @@
 
 (defun convert-any-link* (url)
   (let ((url (sanitize-link url)))
-    (or (convert-lw2-link url)
-	(convert-lw2-slug-link url)
-	(convert-lw2-sequence-link url)
-	(convert-lw1-link url)
-	(convert-ea1-link url)
-	(convert-agentfoundations-link url)
-	(convert-overcomingbias-link url)
-	(convert-lw2-misc-link url)
-	(convert-arbital-link url))))
+    (when (safe-link-p url)
+      (or (convert-lw2-link url)
+	  (convert-lw2-slug-link url)
+	  (convert-lw2-sequence-link url)
+	  (convert-lw1-link url)
+	  (convert-ea1-link url)
+	  (convert-agentfoundations-link url)
+	  (convert-overcomingbias-link url)
+	  (convert-lw2-misc-link url)
+	  (convert-arbital-link url)))))
 
 (defun convert-any-link (url)
   (or (convert-any-link* url) url))
 
 (defun presentable-link (link &optional context)
-  (or (and (ppcre:scan "^#" link) link)
-      (and (not (eq context :image)) (convert-any-link* link))
-      (and (not (eq context :search))
-	   (let ((sanitized-link (sanitize-link link)))
-	     (handler-case
-		 (merge-uris
-		  sanitized-link
-		  (site-link-base *current-site*))
-	       (error () sanitized-link))))))
+  (let ((sanitized-link (sanitize-link link)))
+    (when (safe-link-p sanitized-link context)
+      (or (and (ppcre:scan "^#" sanitized-link) sanitized-link)
+	  (and (not (eq context :image)) (convert-any-link* sanitized-link))
+	  (and (not (eq context :search))
+	       (handler-case
+		   (let ((merged-link
+			   (merge-uris sanitized-link
+				       (site-link-base *current-site*))))
+		     (and (safe-link-p merged-link context) merged-link))
+		 (error () nil)))))))
